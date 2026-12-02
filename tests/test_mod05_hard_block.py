@@ -1,10 +1,20 @@
 from __future__ import annotations
 
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
 from moderation.models import BlockingReason, ModerationCard, IncomingProductEvent, OutgoingModerationEvent
+
+
+@pytest.fixture(autouse=True)
+def b2b_acknowledgement(settings, monkeypatch):
+    settings.B2B_BASE_URL = "https://b2b.example.test"
+    monkeypatch.setattr(
+        "moderation.views.requests.post",
+        lambda *args, **kwargs: SimpleNamespace(status_code=204),
+    )
 
 
 def make_review_card(moderator_id=None) -> ModerationCard:
@@ -29,7 +39,7 @@ def test_hard_block_transitions_to_terminal_and_emits_event(client, settings, mo
     class Response:
         status_code = 200
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         sent["url"] = url
         sent["json"] = json
         sent["headers"] = headers
@@ -206,7 +216,7 @@ def test_blocked_event_matches_b2b_openapi_request(client, settings, monkeypatch
     class Response:
         status_code = 200
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         sent["url"] = url
         sent["json"] = json
         return Response()
@@ -316,7 +326,7 @@ def test_product_created_creates_card_ready_for_hard_block(client, settings, mon
     class Response:
         status_code = 200
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         sent["url"] = url
         sent["json"] = json
         return Response()
@@ -483,7 +493,7 @@ def test_hard_block_after_undelivered_soft_sends_new_hard_event(client, settings
 
     n = {"c": 0}
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         n["c"] += 1
         sent.append(dict(json))
         if n["c"] == 1:
@@ -606,7 +616,7 @@ def test_hard_block_redelivery_keeps_same_idempotency_key(client, settings, monk
 
     n = {"c": 0}
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         n["c"] += 1
         sent_keys.append(json["idempotency_key"])
         if n["c"] == 1:
@@ -641,7 +651,12 @@ def test_hard_block_redelivery_keeps_same_idempotency_key(client, settings, monk
         content_type="application/json",
         HTTP_X_MODERATOR_ID=str(moderator_id),
     )
-    assert r2.status_code == 200
+    assert r2.status_code == 409
+    assert sent_keys == [first_key]
+
+    from moderation.views import deliver_pending_outgoing_events
+
+    assert deliver_pending_outgoing_events()["delivered"] == 1
     assert len(sent_keys) == 2
     assert sent_keys[1] == first_key
     assert OutgoingModerationEvent.objects.filter(card=card, event_type="BLOCKED").count() == 1
@@ -755,7 +770,7 @@ def test_outbox_flush_redelivers_without_moderator(client, settings, monkeypatch
 
     n = {"c": 0}
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         n["c"] += 1
         sent.append(dict(json))
         if n["c"] == 1:
@@ -891,6 +906,19 @@ def test_invalid_block_bodies_return_400_without_side_effects(client) -> None:
 
     cases = [
         {},  # missing reasons
+        {"blocking_reason_id": str(reason.id), "moderator_comment": "legacy"},
+        {"blocking_reason_ids": None, "blocking_reason_id": str(reason.id)},
+        {"blocking_reason_ids": [str(reason.id)], "comment": None},
+        {"blocking_reason_ids": [str(reason.id)], "field_reports": None},
+        {"blocking_reason_ids": [str(reason.id)], "field_reports": [{"field_name": "title", "comment": "legacy"}]},
+        {
+            "blocking_reason_ids": [str(reason.id)],
+            "field_reports": [{"field_path": "title", "message": "bad", "severity": None}],
+        },
+        {
+            "blocking_reason_ids": [str(reason.id)],
+            "field_reports": [{"field_path": "title", "message": " " * 1000 + "x"}],
+        },
         {"blocking_reason_ids": []},
         {"blocking_reason_ids": "not-array"},
         {"blocking_reason_ids": [123]},
@@ -947,7 +975,7 @@ def test_auto_redelivery_worker_delivers_same_key_after_b2b_recovery(client, set
 
     state = {"up": False}
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         sent.append(dict(json))
         if not state["up"]:
             return Fail()
@@ -983,3 +1011,124 @@ def test_auto_redelivery_worker_delivers_same_key_after_b2b_recovery(client, set
     assert event.delivered is True
     assert str(event.idempotency_key) == first_key
     assert any(s.get("idempotency_key") == first_key and s.get("hard_block") is True for s in sent)
+
+@pytest.mark.django_db
+def test_hard_block_invalidates_approval_loaded_by_worker(client, settings, monkeypatch):
+    from moderation.views import deliver_outgoing_event
+
+    settings.B2B_BASE_URL = ""
+    moderator_id = uuid.uuid4()
+    card = make_review_card(moderator_id)
+    headers = {"HTTP_X_MODERATOR_ID": str(moderator_id)}
+    approve = client.post(f"/api/v1/tickets/{card.id}/approve", {}, content_type="application/json", **headers)
+    assert approve.status_code == 500
+    approval = OutgoingModerationEvent.objects.select_related("card").get(card=card, event_type="MODERATED")
+
+    reason = BlockingReason.objects.get(code="COUNTERFEIT")
+    block = client.post(
+        f"/api/v1/tickets/{card.id}/block",
+        {"blocking_reason_ids": [str(reason.id)]},
+        content_type="application/json",
+        **headers,
+    )
+    assert block.status_code == 500
+
+    sent = []
+
+    def acknowledge(url, *, json, headers, timeout, allow_redirects):
+        sent.append(json["event_type"])
+        return SimpleNamespace(status_code=204)
+
+    settings.B2B_BASE_URL = "https://b2b.example.test"
+    monkeypatch.setattr("moderation.views.requests.post", acknowledge)
+    assert deliver_outgoing_event(approval) is None
+    assert sent == []
+    assert not OutgoingModerationEvent.objects.filter(pk=approval.pk).exists()
+    card.refresh_from_db()
+    assert card.status == ModerationCard.Status.HARD_BLOCKED
+
+
+@pytest.mark.django_db
+def test_worker_delivers_hard_block_after_product_deletion(client, settings, monkeypatch):
+    from moderation.views import deliver_pending_outgoing_events
+
+    settings.B2B_BASE_URL = ""
+    moderator_id = uuid.uuid4()
+    card = make_review_card(moderator_id)
+    reason = BlockingReason.objects.get(code="COUNTERFEIT")
+    sent = []
+
+    def acknowledge(url, *, json, headers, timeout, allow_redirects):
+        assert allow_redirects is False
+        sent.append(json)
+        return SimpleNamespace(status_code=204)
+
+    monkeypatch.setattr("moderation.views.requests.post", acknowledge)
+    block = client.post(
+        f"/api/v1/tickets/{card.id}/block",
+        {"blocking_reason_ids": [str(reason.id)]},
+        content_type="application/json",
+        HTTP_X_MODERATOR_ID=str(moderator_id),
+    )
+    assert block.status_code == 500
+    assert block.json()["code"] == "B2B_EVENT_FAILED"
+    card.refresh_from_db()
+    assert card.status == ModerationCard.Status.HARD_BLOCKED
+    event = OutgoingModerationEvent.objects.get(card=card, event_type="BLOCKED")
+    assert not event.delivered
+    assert event.delivered_at is None
+    assert deliver_pending_outgoing_events()["failed"] == 1
+    assert not sent
+
+    deleted = client.post(
+        "/api/v1/events/product",
+        {"event": "DELETED", "idempotency_key": str(uuid.uuid4()), "product_id": str(card.product_id)},
+        content_type="application/json",
+        HTTP_X_SERVICE_KEY=settings.SERVICE_KEY,
+    )
+    assert deleted.status_code == 202
+    assert not ModerationCard.objects.filter(pk=card.pk).exists()
+    event.refresh_from_db()
+    assert event.card_id is None
+    assert not event.delivered
+
+    settings.B2B_BASE_URL = "https://b2b.example.test"
+    assert deliver_pending_outgoing_events()["delivered"] == 1
+    event.refresh_from_db()
+    assert event.delivered
+    assert event.delivered_at is not None
+    assert sent == [event.payload]
+    assert sent[0]["idempotency_key"] == str(event.idempotency_key)
+    assert sent[0]["product_id"] == str(card.product_id)
+    assert sent[0]["hard_block"] is True
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "reason_code, same_moderator, expected_code",
+    [
+        ("COUNTERFEIT", True, "HARD_BLOCKED"),
+        ("COUNTERFEIT", False, "HARD_BLOCKED"),
+        ("DESCRIPTION_MISMATCH", True, "INVALID_STATUS"),
+    ],
+)
+def test_block_retry_does_not_deliver_pending_decision(client, settings, reason_code, same_moderator, expected_code):
+    settings.B2B_BASE_URL = ""
+    moderator_id = uuid.uuid4()
+    card = make_review_card(moderator_id)
+    reason = BlockingReason.objects.get(code=reason_code)
+    url = f"/api/v1/tickets/{card.id}/block"
+    body = {"blocking_reason_ids": [str(reason.id)]}
+    first = client.post(url, body, content_type="application/json", HTTP_X_MODERATOR_ID=str(moderator_id))
+    assert first.status_code == 500
+
+    settings.B2B_BASE_URL = "https://b2b.example.test"
+    retry = client.post(
+        url,
+        body,
+        content_type="application/json",
+        HTTP_X_MODERATOR_ID=str(moderator_id if same_moderator else uuid.uuid4()),
+    )
+    assert retry.status_code == 409
+    assert retry.json()["code"] == expected_code
+    assert not OutgoingModerationEvent.objects.get(card=card).delivered

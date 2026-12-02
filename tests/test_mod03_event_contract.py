@@ -21,9 +21,10 @@ def test_mod03_approve_event_matches_b2b_openapi_request(client, settings, monke
     settings.B2B_BASE_URL = "https://b2b.example.test"
 
     class Response:
-        status_code = 200
+        status_code = 204
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
+        assert allow_redirects is False
         sent["url"] = url
         sent["json"] = json
         sent["headers"] = headers

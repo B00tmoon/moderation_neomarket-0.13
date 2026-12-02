@@ -161,14 +161,16 @@ class OutgoingModerationEventAdmin(admin.ModelAdmin):
         from .views import deliver_outgoing_event
         import requests
 
-        ok = fail = 0
+        ok = fail = skipped = 0
         for event in queryset.filter(delivered=False):
             try:
-                deliver_outgoing_event(event)
-                ok += 1
+                if deliver_outgoing_event(event) is None:
+                    skipped += 1
+                else:
+                    ok += 1
             except requests.RequestException:
                 fail += 1
-        self.message_user(request, f"Redelivered={ok}, failed={fail}")
+        self.message_user(request, f"Redelivered={ok}, failed={fail}, skipped={skipped}")
 
 
 @admin.register(IncomingProductEvent)

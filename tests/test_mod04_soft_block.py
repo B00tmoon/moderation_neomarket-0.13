@@ -1,10 +1,20 @@
 from __future__ import annotations
 
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
 from moderation.models import BlockingReason, ModerationCard, OutgoingModerationEvent
+
+
+@pytest.fixture(autouse=True)
+def b2b_acknowledgement(settings, monkeypatch):
+    settings.B2B_BASE_URL = "https://b2b.example.test"
+    monkeypatch.setattr(
+        "moderation.views.requests.post",
+        lambda *args, **kwargs: SimpleNamespace(status_code=204),
+    )
 
 
 def make_review_card(moderator_id=None) -> ModerationCard:
@@ -110,7 +120,7 @@ def test_soft_block_emits_event_to_b2b(client, settings, monkeypatch) -> None:
     class Response:
         status_code = 200
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         sent["url"] = url
         sent["json"] = json
         sent["headers"] = headers

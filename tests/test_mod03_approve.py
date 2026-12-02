@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,7 +34,7 @@ def test_approve_transitions_to_moderated_and_emits_event(client, settings, monk
     class Response:
         status_code = 200
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         sent["url"] = url
         sent["json"] = json
         sent["headers"] = headers
@@ -66,7 +67,9 @@ def test_approve_transitions_to_moderated_and_emits_event(client, settings, monk
 
 
 @pytest.mark.django_db
-def test_protocol_approve_returns_ticket_response_shape(client) -> None:
+def test_protocol_approve_returns_ticket_response_shape(client, settings, monkeypatch) -> None:
+    settings.B2B_BASE_URL = "https://b2b.example.test"
+    monkeypatch.setattr("moderation.views.requests.post", lambda *args, **kwargs: SimpleNamespace(status_code=200))
     moderator_id = uuid.uuid4()
     card = make_card(moderator_id=moderator_id)
 
@@ -193,7 +196,7 @@ def test_approve_idempotent_outgoing_event(client, settings, monkeypatch) -> Non
     class Response:
         status_code = 200
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         sent_keys.append(json["idempotency_key"])
         return Response()
 
@@ -232,7 +235,7 @@ def test_product_created_claim_approve_end_to_end(client, settings, monkeypatch)
     class Response:
         status_code = 200
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         sent["url"] = url
         sent["json"] = json
         return Response()
@@ -301,7 +304,7 @@ def test_new_approve_after_edited_emits_new_event(client, settings, monkeypatch)
     class Response:
         status_code = 200
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         sent_keys.append(json["idempotency_key"])
         return Response()
 
@@ -397,7 +400,7 @@ def test_new_approve_after_edited_despite_undelivered_previous(client, settings,
 
     call_count = {"n": 0}
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         call_count["n"] += 1
         # Первая доставка падает — IN_REVIEW + undelivered outbox с фиксированным ключом
         if call_count["n"] == 1:
@@ -497,7 +500,7 @@ def test_approve_redelivery_keeps_same_idempotency_key(client, settings, monkeyp
 
     n = {"c": 0}
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         n["c"] += 1
         sent_keys.append(json["idempotency_key"])
         if n["c"] == 1:
@@ -552,7 +555,7 @@ def test_approve_b2b_failure_keeps_in_review_and_same_key_on_retry(client, setti
 
     n = {"c": 0}
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         n["c"] += 1
         sent_keys.append(json["idempotency_key"])
         if n["c"] == 1:
@@ -651,7 +654,7 @@ def test_outbox_redelivery_finalizes_moderated_and_same_key_on_retry(client, set
 
     n = {"c": 0}
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         n["c"] += 1
         sent_keys.append(json["idempotency_key"])
         if n["c"] == 1:
@@ -720,7 +723,7 @@ def test_moderator_retry_before_redelivery_keeps_same_key(client, settings, monk
 
     n = {"c": 0}
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         n["c"] += 1
         sent_keys.append(json["idempotency_key"])
         if n["c"] == 1:
@@ -749,3 +752,82 @@ def test_moderator_retry_before_redelivery_keeps_same_key(client, settings, monk
     assert card.status == ModerationCard.Status.MODERATED
     assert sent_keys[1] == first_key
     assert OutgoingModerationEvent.objects.filter(card=card, event_type="MODERATED").count() == 1
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("base_url, status_code", [("", None), ("https://b2b.example.test", 302)])
+def test_approve_requires_b2b_acknowledgement(client, settings, monkeypatch, base_url, status_code):
+    settings.B2B_BASE_URL = base_url
+    moderator_id = uuid.uuid4()
+    card = make_card(moderator_id=moderator_id)
+    sent = []
+
+    def fake_post(url, *, json, headers, timeout, allow_redirects):
+        assert allow_redirects is False
+        sent.append(json["idempotency_key"])
+        return SimpleNamespace(status_code=status_code)
+
+    monkeypatch.setattr("moderation.views.requests.post", fake_post)
+    response = client.post(
+        f"/api/v1/tickets/{card.id}/approve",
+        {},
+        content_type="application/json",
+        HTTP_X_MODERATOR_ID=str(moderator_id),
+    )
+
+    assert response.status_code == 500
+    assert response.json()["code"] == "B2B_EVENT_FAILED"
+    card.refresh_from_db()
+    assert card.status == ModerationCard.Status.IN_REVIEW
+    event = OutgoingModerationEvent.objects.get(card=card, event_type="MODERATED")
+    assert not event.delivered
+    assert event.delivered_at is None
+    assert sent == ([str(event.idempotency_key)] if base_url else [])
+
+
+@pytest.mark.django_db
+def test_edited_cancels_approval_already_loaded_by_outbox(client, settings, monkeypatch):
+    from moderation.views import deliver_outgoing_event, deliver_pending_outgoing_events
+
+    settings.B2B_BASE_URL = ""
+    moderator_id = uuid.uuid4()
+    card = make_card(moderator_id=moderator_id)
+    approve = client.post(
+        f"/api/v1/tickets/{card.id}/approve",
+        {},
+        content_type="application/json",
+        HTTP_X_MODERATOR_ID=str(moderator_id),
+    )
+    assert approve.status_code == 500
+    cached_event = OutgoingModerationEvent.objects.select_related("card").get(card=card)
+
+    settings.B2B_BASE_URL = "https://b2b.example.test"
+    edited = client.post(
+        "/api/v1/events/product",
+        {
+            "event_type": "PRODUCT_EDITED",
+            "idempotency_key": str(uuid.uuid4()),
+            "occurred_at": "2026-03-20T12:00:00Z",
+            "payload": {
+                "product_id": str(card.product_id),
+                "seller_id": str(card.seller_id),
+                "json_after": {"title": "Updated title", "skus": card.json_after["skus"]},
+            },
+        },
+        content_type="application/json",
+        HTTP_X_SERVICE_KEY=settings.SERVICE_KEY,
+    )
+    assert edited.status_code == 202, edited.json()
+
+    def unexpected_post(*args, **kwargs):
+        pytest.fail("The approval from before EDITED reached B2B")
+
+    monkeypatch.setattr("moderation.views.requests.post", unexpected_post)
+    assert deliver_outgoing_event(cached_event) is None
+    assert deliver_pending_outgoing_events() == {"delivered": 0, "failed": 0, "skipped": 0}
+    assert not OutgoingModerationEvent.objects.filter(pk=cached_event.pk).exists()
+    card.refresh_from_db()
+    assert card.status == ModerationCard.Status.PENDING
+    assert card.assigned_moderator_id is None
+    assert card.decision_at is None
+    assert card.json_after["title"] == "Updated title"

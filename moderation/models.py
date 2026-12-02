@@ -73,7 +73,9 @@ class ModerationCard(models.Model):
 class OutgoingModerationEvent(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     idempotency_key = models.UUIDField(default=uuid.uuid4, unique=True)
-    card = models.ForeignKey(ModerationCard, on_delete=models.CASCADE, related_name="outgoing_events")
+    card = models.ForeignKey(
+        ModerationCard, null=True, blank=True, on_delete=models.SET_NULL, related_name="outgoing_events"
+    )
     event_type = models.CharField(max_length=32)
     payload = models.JSONField(default=dict)
     delivered = models.BooleanField(default=False)

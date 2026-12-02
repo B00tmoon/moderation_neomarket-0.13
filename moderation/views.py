@@ -7,6 +7,8 @@ import uuid
 
 import requests
 from django.conf import settings
+from django.db import connection, transaction
+from django.db.models import F
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -193,34 +195,42 @@ def ensure_outgoing_event(card: ModerationCard, payload: dict, event_type: str) 
     )
 
 
-def finalize_card_after_successful_delivery(event: OutgoingModerationEvent) -> None:
-    """
-    После успешной доставки в B2B завершаем статус карточки.
-
-    Для MODERATED: IN_REVIEW → MODERATED (и при доотправке worker/outbox, и при retry модератора).
-    BLOCKED/HARD_BLOCKED уже выставлены до send — не трогаем.
-    """
-    if event.event_type != "MODERATED" or event.card_id is None:
-        return
-    card = event.card
-    if card is None:
-        return
-    if card.status == ModerationCard.Status.IN_REVIEW:
-        card.status = ModerationCard.Status.MODERATED
-        card.save(update_fields=["status", "updated_at"])
+def lock_card(card_id) -> ModerationCard | None:
+    cards = ModerationCard.objects.filter(pk=card_id)
+    if connection.vendor == "sqlite":
+        # SQLite ignores SELECT FOR UPDATE. Acquire its write lock before reading.
+        cards.update(status=F("status"))
+    return cards.select_for_update().first()
 
 
-def deliver_outgoing_event(event: OutgoingModerationEvent) -> OutgoingModerationEvent:
-    """HTTP-доставка сохранённого outbox-события. Не меняет ключ и payload решения."""
+def deliver_outgoing_event(event: OutgoingModerationEvent) -> OutgoingModerationEvent | None:
+    if event.event_type != "MODERATED":
+        return post_outgoing_event(event)
+
+    with transaction.atomic():
+        card = lock_card(event.card_id)
+        if card is None or card.status not in (
+            ModerationCard.Status.IN_REVIEW,
+            ModerationCard.Status.MODERATED,
+        ):
+            return None
+        event = OutgoingModerationEvent.objects.filter(pk=event.pk, card=card).first()
+        if event is None or event.idempotency_key != stable_event_idempotency_key(card, "MODERATED"):
+            return None
+
+        post_outgoing_event(event)
+        if card.status == ModerationCard.Status.IN_REVIEW:
+            card.status = ModerationCard.Status.MODERATED
+            card.save(update_fields=["status", "updated_at"])
+        return event
+
+
+def post_outgoing_event(event: OutgoingModerationEvent) -> OutgoingModerationEvent:
     if event.delivered:
-        finalize_card_after_successful_delivery(event)
         return event
-    if not settings.B2B_BASE_URL:
-        event.delivered = True
-        event.delivered_at = timezone.now()
-        event.save(update_fields=["delivered", "delivered_at"])
-        finalize_card_after_successful_delivery(event)
-        return event
+    base_url = (settings.B2B_BASE_URL or "").strip().rstrip("/")
+    if not base_url:
+        raise requests.RequestException("B2B_BASE_URL is required for moderation event delivery")
 
     request_payload = event.payload or {}
     if "idempotency_key" not in request_payload:
@@ -232,24 +242,26 @@ def deliver_outgoing_event(event: OutgoingModerationEvent) -> OutgoingModeration
         event.payload = request_payload
         event.save(update_fields=["payload"])
 
-    url = f"{settings.B2B_BASE_URL.rstrip('/')}/api/v1/moderation/events"
+    url = f"{base_url}/api/v1/moderation/events"
     response = requests.post(
         url,
         json=request_payload,
         headers={"X-Service-Key": settings.B2B_SERVICE_KEY},
         timeout=settings.B2B_TIMEOUT_SECONDS,
+        allow_redirects=False,
     )
-    if response.status_code >= 400:
+    if not 200 <= response.status_code < 300:
         raise requests.HTTPError(f"B2B moderation event failed: {response.status_code}", response=response)
     event.delivered = True
     event.delivered_at = timezone.now()
     event.payload = request_payload
     event.save(update_fields=["delivered", "delivered_at", "payload"])
-    finalize_card_after_successful_delivery(event)
     return event
 
 
-def send_moderation_event(card: ModerationCard, payload: dict, event_type: str) -> OutgoingModerationEvent:
+def send_moderation_event(
+    card: ModerationCard, payload: dict, event_type: str
+) -> OutgoingModerationEvent | None:
     """Сохранить outbox (стабильный ключ) и попытаться доставить."""
     event = ensure_outgoing_event(card, payload, event_type)
     return deliver_outgoing_event(event)
@@ -264,16 +276,15 @@ def deliver_pending_outgoing_events(*, limit: int = 100) -> dict:
     delivered = failed = skipped = 0
     qs = (
         OutgoingModerationEvent.objects.filter(delivered=False)
-        .select_related("card")
+        .exclude(card__isnull=True, event_type="MODERATED")
         .order_by("created_at")[:limit]
     )
     for event in qs:
-        if event.card_id is None:
-            skipped += 1
-            continue
         try:
-            deliver_outgoing_event(event)
-            delivered += 1
+            if deliver_outgoing_event(event) is None:
+                skipped += 1
+            else:
+                delivered += 1
         except requests.RequestException:
             failed += 1
     return {"delivered": delivered, "failed": failed, "skipped": skipped}
@@ -342,8 +353,6 @@ def approve_card(request: HttpRequest, *, ticket_id=None, product_id=None, proto
     idempotency_key для повторной доставки того же решения.
     Удалённый товар (до или во время обработки) → всегда 404.
     """
-    from django.db import transaction
-
     moderator_id = current_moderator_id(request)
     if moderator_id is None:
         return error(401, "UNAUTHORIZED", "Moderator identity is required")
@@ -361,9 +370,8 @@ def approve_card(request: HttpRequest, *, ticket_id=None, product_id=None, proto
 
     try:
         with transaction.atomic():
-            try:
-                card = ModerationCard.objects.select_for_update().get(pk=card.pk)
-            except ModerationCard.DoesNotExist:
+            card = lock_card(card.pk)
+            if card is None:
                 return error(404, "NOT_FOUND", "Product not found in moderation queue")
 
             # OpenAPI / канон: неподходящий статус (включая HARD_BLOCKED) → 409
@@ -375,8 +383,10 @@ def approve_card(request: HttpRequest, *, ticket_id=None, product_id=None, proto
                 if card.assigned_moderator_id != moderator_id:
                     return error(409, "INVALID_STATUS", "Product is not in review status")
                 existing = (
-                    OutgoingModerationEvent.objects.filter(card=card, event_type="MODERATED")
-                    .order_by("-created_at")
+                    OutgoingModerationEvent.objects.filter(
+                        card=card, event_type="MODERATED",
+                        idempotency_key=stable_event_idempotency_key(card, "MODERATED"),
+                    )
                     .first()
                 )
                 if existing is not None and existing.delivered:
@@ -390,12 +400,14 @@ def approve_card(request: HttpRequest, *, ticket_id=None, product_id=None, proto
                     "moderator_comment": card.decision_comment or None,
                 }
                 try:
-                    send_moderation_event(card, event_payload, "MODERATED")
+                    outgoing = send_moderation_event(card, event_payload, "MODERATED")
                 except requests.RequestException:
                     schedule_outbox_wakeup()
                     return error(500, "B2B_EVENT_FAILED", "Could not deliver moderation decision to B2B")
                 if not ModerationCard.objects.filter(pk=card.pk).exists():
                     return error(404, "NOT_FOUND", "Product not found in moderation queue")
+                if outgoing is None:
+                    return error(409, "INVALID_STATUS", "Approval is no longer current")
                 return JsonResponse(ticket_payload(card) if protocol_response else product_decision_payload(card))
 
             if card.status != ModerationCard.Status.IN_REVIEW:
@@ -449,7 +461,7 @@ def approve_card(request: HttpRequest, *, ticket_id=None, product_id=None, proto
                 "moderator_comment": card.decision_comment or None,
             }
             try:
-                send_moderation_event(card, event_payload, "MODERATED")
+                outgoing = send_moderation_event(card, event_payload, "MODERATED")
             except requests.RequestException:
                 # status остаётся IN_REVIEW; outbox + decision_at сохранены; worker доотправит
                 schedule_outbox_wakeup()
@@ -461,10 +473,8 @@ def approve_card(request: HttpRequest, *, ticket_id=None, product_id=None, proto
             except ModerationCard.DoesNotExist:
                 return error(404, "NOT_FOUND", "Product not found in moderation queue")
 
-            # deliver_outgoing_event уже мог выставить MODERATED; гарантируем финал
-            if card.status != ModerationCard.Status.MODERATED:
-                card.status = ModerationCard.Status.MODERATED
-                card.save(update_fields=["status", "updated_at"])
+            if outgoing is None or card.status != ModerationCard.Status.MODERATED:
+                return error(409, "INVALID_STATUS", "Approval is no longer current")
 
     except ModerationCard.DoesNotExist:
         return error(404, "NOT_FOUND", "Product not found in moderation queue")
@@ -472,21 +482,13 @@ def approve_card(request: HttpRequest, *, ticket_id=None, product_id=None, proto
     return JsonResponse(ticket_payload(card) if protocol_response else product_decision_payload(card))
 
 
-def blocking_reason_from_payload(payload: dict) -> BlockingReason | None:
-    """Legacy helper: первая валидная причина (для совместимости)."""
-    reasons, err = resolve_all_blocking_reasons(payload)
-    if err or not reasons:
-        return None
-    return reasons[0]
-
-
-def resolve_all_blocking_reasons(payload: dict) -> tuple[list[BlockingReason] | None, str | None]:
+def resolve_all_blocking_reasons(payload: dict, *, legacy: bool) -> tuple[list[BlockingReason] | None, str | None]:
     """
     Валидирует ВЕСЬ список blocking_reason_ids (OpenAPI required) или legacy blocking_reason_id.
     Любая ошибка → (None, message); тикет не должен меняться.
     """
     reason_ids = payload.get("blocking_reason_ids")
-    if reason_ids is not None:
+    if not legacy or reason_ids is not None:
         if not isinstance(reason_ids, list):
             return None, "blocking_reason_ids must be an array"
         if len(reason_ids) < 1:
@@ -499,7 +501,7 @@ def resolve_all_blocking_reasons(payload: dict) -> tuple[list[BlockingReason] | 
             if not isinstance(raw, str):
                 return None, f"blocking_reason_ids items must be uuid strings, got: {type(raw).__name__}"
             parsed = parse_uuid(raw)
-            if parsed is None:
+            if parsed is None or (not legacy and str(parsed) != raw.lower()):
                 return None, f"invalid blocking_reason_id uuid: {raw}"
             if parsed in seen:
                 continue
@@ -526,15 +528,9 @@ def resolve_all_blocking_reasons(payload: dict) -> tuple[list[BlockingReason] | 
     return [reason], None
 
 
-def validate_block_comment(payload: dict) -> tuple[str | None, str | None]:
-    """OpenAPI: comment optional string, maxLength 2000. Не string → 400."""
-    if "moderator_comment" in payload and "comment" not in payload:
-        raw = payload.get("moderator_comment")
-    elif "comment" in payload:
-        raw = payload.get("comment")
-    else:
-        raw = payload.get("moderator_comment")
-    if raw is None:
+def validate_block_comment(payload: dict, *, legacy: bool) -> tuple[str | None, str | None]:
+    raw = payload.get("comment", payload.get("moderator_comment") if legacy else "")
+    if raw is None and legacy:
         return "", None
     if not isinstance(raw, str):
         return None, "comment must be a string"
@@ -543,9 +539,9 @@ def validate_block_comment(payload: dict) -> tuple[str | None, str | None]:
     return raw.strip(), None
 
 
-def normalize_field_reports(value) -> list[dict] | None:
+def normalize_field_reports(value, *, legacy: bool) -> list[dict] | None:
     """OpenAPI FieldReport: required field_path, message (strings); severity enum; message ≤1000."""
-    if value is None:
+    if value is None and legacy:
         return []
     if not isinstance(value, list):
         return None
@@ -555,26 +551,26 @@ def normalize_field_reports(value) -> list[dict] | None:
             return None
         # primary OpenAPI names; legacy aliases only if primary missing
         field_path = item.get("field_path")
-        if field_path is None:
+        if field_path is None and legacy:
             field_path = item.get("field_name")
         message = item.get("message")
-        if message is None:
+        if message is None and legacy:
             message = item.get("comment")
         if not isinstance(field_path, str) or not isinstance(message, str):
             return None
         field_path_s = field_path.strip()
         message_s = message.strip()
-        if not field_path_s or not message_s:
+        if legacy and (not field_path_s or not message_s):
             return None
-        if len(message_s) > 1000:
+        if len(message_s if legacy else message) > 1000:
             return None
         severity = item.get("severity", "ERROR")
-        if severity is None:
+        if severity is None and legacy:
             severity = "ERROR"
         if not isinstance(severity, str) or severity not in {"INFO", "WARNING", "ERROR"}:
             return None
         entry: dict = {"field_path": field_path_s, "message": message_s, "severity": severity}
-        sku_raw = item.get("sku_id")
+        sku_raw = item.get("sku_id") if legacy else None
         if sku_raw is not None:
             if not isinstance(sku_raw, str):
                 return None
@@ -586,7 +582,7 @@ def normalize_field_reports(value) -> list[dict] | None:
     return normalized
 
 
-def validate_block_decision_body(payload: dict) -> tuple[dict | None, tuple[str, str] | None]:
+def validate_block_decision_body(payload: dict, *, legacy: bool) -> tuple[dict | None, tuple[str, str] | None]:
     """
     Полная проверка BlockDecisionRequest до любых side-effects.
     Returns (parsed, None) or (None, (code, message)).
@@ -594,19 +590,16 @@ def validate_block_decision_body(payload: dict) -> tuple[dict | None, tuple[str,
     if not isinstance(payload, dict):
         return None, ("INVALID_REQUEST", "Request body must be a JSON object")
 
-    reasons, reason_err = resolve_all_blocking_reasons(payload)
+    reasons, reason_err = resolve_all_blocking_reasons(payload, legacy=legacy)
     if reason_err:
         code = "UNKNOWN_REASON" if "not found" in reason_err or "inactive" in reason_err else "INVALID_REQUEST"
         return None, (code, reason_err)
 
-    comment, comment_err = validate_block_comment(payload)
+    comment, comment_err = validate_block_comment(payload, legacy=legacy)
     if comment_err:
         return None, ("INVALID_REQUEST", comment_err)
 
-    if "field_reports" in payload and payload.get("field_reports") is not None:
-        if not isinstance(payload.get("field_reports"), list):
-            return None, ("INVALID_FIELD_REPORTS", "field_reports must be an array")
-    field_reports = normalize_field_reports(payload.get("field_reports"))
+    field_reports = normalize_field_reports(payload.get("field_reports", []), legacy=legacy)
     if field_reports is None:
         return None, (
             "INVALID_FIELD_REPORTS",
@@ -616,11 +609,8 @@ def validate_block_decision_body(payload: dict) -> tuple[dict | None, tuple[str,
 
     assert reasons is not None
     primary_reason = next((r for r in reasons if r.hard_block), reasons[0])
-    is_hard = any(r.hard_block for r in reasons)
     return {
-        "reasons": reasons,
         "primary_reason": primary_reason,
-        "is_hard": is_hard,
         "comment": comment or "",
         "field_reports": field_reports,
     }, None
@@ -637,9 +627,9 @@ def b2b_field_reports(field_reports: list[dict]) -> list[dict]:
     ]
 
 
-def decline_card(request: HttpRequest, *, ticket_id=None, product_id=None, protocol_response: bool) -> JsonResponse:
-    from django.db import transaction
-
+def decline_card(
+    request: HttpRequest, *, ticket_id=None, product_id=None, protocol_response: bool, legacy: bool = True
+) -> JsonResponse:
     moderator_id = current_moderator_id(request)
     if moderator_id is None:
         return error(401, "UNAUTHORIZED", "Moderator identity is required")
@@ -650,116 +640,53 @@ def decline_card(request: HttpRequest, *, ticket_id=None, product_id=None, proto
 
     try:
         payload = request_json(request)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return error(400, "INVALID_JSON", "Request body must be valid JSON")
     except TypeError:
         return error(400, "INVALID_REQUEST", "Request body must be a JSON object")
-    if not isinstance(payload, dict):
-        return error(400, "INVALID_REQUEST", "Request body must be a JSON object")
 
-    # --- Redelivery сохранённого HARD_BLOCKED без зависимости от is_active причины ---
-    if card.status == ModerationCard.Status.HARD_BLOCKED:
-        undelivered = (
-            OutgoingModerationEvent.objects.filter(card=card, event_type="BLOCKED", delivered=False)
-            .order_by("-created_at")
-            .first()
-        )
-        if undelivered is not None and (undelivered.payload or {}).get("hard_block") is True:
-            try:
-                deliver_outgoing_event(undelivered)
-            except requests.RequestException:
-                return error(500, "B2B_EVENT_FAILED", "Could not deliver moderation decision to B2B")
-            card.refresh_from_db()
-            return JsonResponse(ticket_payload(card) if protocol_response else product_decision_payload(card))
-        return error(409, "HARD_BLOCKED", "Product is permanently blocked")
+    with transaction.atomic():
+        card = lock_card(card.pk)
+        if card is None:
+            return error(404, "NOT_FOUND", "Product not found in moderation queue")
+        if card.status == ModerationCard.Status.HARD_BLOCKED:
+            return error(409, "HARD_BLOCKED", "Product is permanently blocked")
+        if card.status != ModerationCard.Status.IN_REVIEW:
+            return error(409, "INVALID_STATUS", "Product is not in review status")
+        if card.assigned_moderator_id != moderator_id:
+            return error(409, "NOT_ASSIGNED", "This moderation card is not assigned to you")
 
-    # Полная валидация тела ДО любых изменений тикета (OpenAPI BlockDecisionRequest)
-    parsed, verr = validate_block_decision_body(payload)
-    if verr is not None:
-        return error(400, verr[0], verr[1])
-    assert parsed is not None
-    primary_reason = parsed["primary_reason"]
-    is_hard = parsed["is_hard"]
-    comment = parsed["comment"]
-    field_reports = parsed["field_reports"]
+        parsed, validation_error = validate_block_decision_body(payload, legacy=legacy)
+        if validation_error is not None:
+            return error(400, *validation_error)
 
-    target_status = ModerationCard.Status.HARD_BLOCKED if is_hard else ModerationCard.Status.BLOCKED
-    outgoing: OutgoingModerationEvent | None = None
+        reason = parsed["primary_reason"]
+        is_hard = reason.hard_block
+        card.status = ModerationCard.Status.HARD_BLOCKED if is_hard else ModerationCard.Status.BLOCKED
+        card.decision_at = timezone.now()
+        card.decision_comment = parsed["comment"]
+        card.blocking_reason = reason
+        card.field_reports = parsed["field_reports"]
+        card.save(update_fields=[
+            "status", "decision_at", "decision_comment", "blocking_reason", "field_reports", "updated_at",
+        ])
+        OutgoingModerationEvent.objects.filter(card=card, event_type="MODERATED", delivered=False).delete()
+        outgoing = ensure_outgoing_event(card, {
+            "product_id": str(card.product_id),
+            "event_type": "BLOCKED",
+            "moderator_id": str(moderator_id),
+            "moderator_comment": card.decision_comment or None,
+            "blocking_reason_id": str(reason.id),
+            "hard_block": is_hard,
+            "field_reports": b2b_field_reports(card.field_reports),
+        }, "BLOCKED")
 
     try:
-        with transaction.atomic():
-            try:
-                card = ModerationCard.objects.select_for_update().get(pk=card.pk)
-            except ModerationCard.DoesNotExist:
-                return error(404, "NOT_FOUND", "Product not found in moderation queue")
+        deliver_outgoing_event(outgoing)
+    except requests.RequestException:
+        schedule_outbox_wakeup()
+        return error(500, "B2B_EVENT_FAILED", "Could not deliver moderation decision to B2B")
 
-            # Гонка: параллельный hard-block успел завершиться
-            if card.status == ModerationCard.Status.HARD_BLOCKED:
-                return error(409, "HARD_BLOCKED", "Product is permanently blocked")
-
-            # Повтор soft BLOCKED (lost response) — redelivery с тем же ключом
-            if card.status == ModerationCard.Status.BLOCKED and card.assigned_moderator_id == moderator_id and not is_hard:
-                undelivered = (
-                    OutgoingModerationEvent.objects.filter(card=card, event_type="BLOCKED", delivered=False)
-                    .order_by("-created_at")
-                    .first()
-                )
-                if undelivered is not None:
-                    outgoing = undelivered
-                else:
-                    event_payload = {
-                        "product_id": str(card.product_id),
-                        "event_type": "BLOCKED",
-                        "moderator_id": str(card.assigned_moderator_id) if card.assigned_moderator_id else None,
-                        "moderator_comment": card.decision_comment or None,
-                        "blocking_reason_id": str(card.blocking_reason_id) if card.blocking_reason_id else str(primary_reason.id),
-                        "hard_block": False,
-                        "field_reports": b2b_field_reports(card.field_reports or []),
-                    }
-                    outgoing = ensure_outgoing_event(card, event_payload, "BLOCKED")
-            elif card.status != ModerationCard.Status.IN_REVIEW:
-                return error(409, "INVALID_STATUS", "Product is not in review status")
-            elif card.assigned_moderator_id != moderator_id:
-                return error(409, "NOT_ASSIGNED", "This moderation card is not assigned to you")
-            else:
-                # 1) Сначала save решения + outbox (ключ фиксируется до HTTP)
-                card.status = target_status
-                card.decision_at = timezone.now()
-                card.decision_comment = comment or ""
-                card.blocking_reason = primary_reason
-                card.field_reports = field_reports
-                card.save(
-                    update_fields=[
-                        "status",
-                        "decision_at",
-                        "decision_comment",
-                        "blocking_reason",
-                        "field_reports",
-                        "updated_at",
-                    ]
-                )
-                event_payload = {
-                    "product_id": str(card.product_id),
-                    "event_type": "BLOCKED",
-                    "moderator_id": str(card.assigned_moderator_id) if card.assigned_moderator_id else None,
-                    "moderator_comment": card.decision_comment or None,
-                    "blocking_reason_id": str(primary_reason.id),
-                    "hard_block": is_hard,
-                    "field_reports": b2b_field_reports(field_reports),
-                }
-                outgoing = ensure_outgoing_event(card, event_payload, "BLOCKED")
-    except ModerationCard.DoesNotExist:
-        return error(404, "NOT_FOUND", "Product not found in moderation queue")
-
-    # 2) HTTP вне транзакции: при сбое решение и ключ уже сохранены → авто-доотправка worker
-    if outgoing is not None:
-        try:
-            deliver_outgoing_event(outgoing)
-        except requests.RequestException:
-            schedule_outbox_wakeup()
-            return error(500, "B2B_EVENT_FAILED", "Could not deliver moderation decision to B2B")
-
-    card.refresh_from_db()
     return JsonResponse(ticket_payload(card) if protocol_response else product_decision_payload(card))
 
 
@@ -862,7 +789,11 @@ def product_event(request: HttpRequest) -> JsonResponse:
 
     if event_type == "DELETED":
         if card is not None:
-            card.delete()
+            with transaction.atomic():
+                card = lock_card(card.pk)
+                if card is not None:
+                    card.outgoing_events.filter(event_type="MODERATED", delivered=False).delete()
+                    card.delete()
         return JsonResponse({"status": "archived"}, status=202)
 
     if card is not None and card.status == ModerationCard.Status.HARD_BLOCKED:
@@ -911,12 +842,9 @@ def product_event(request: HttpRequest) -> JsonResponse:
         return JsonResponse({"status": "accepted"}, status=202)
 
     if event_type == "EDITED" and card is not None:
-        from django.db import transaction
-
         with transaction.atomic():
-            try:
-                card = ModerationCard.objects.select_for_update().get(pk=card.pk)
-            except ModerationCard.DoesNotExist:
+            card = lock_card(card.pk)
+            if card is None:
                 return error(400, "INVALID_REQUEST", "Product not found in moderation")
             # Канон: EDITED на HARD_BLOCKED игнорируется (в т.ч. гонка с hard-block)
             if card.status == ModerationCard.Status.HARD_BLOCKED:
@@ -1142,7 +1070,7 @@ def approve_product(request: HttpRequest, product_id) -> JsonResponse:
 @csrf_exempt
 @require_http_methods(["POST"])
 def block_ticket(request: HttpRequest, ticket_id) -> JsonResponse:
-    return decline_card(request, ticket_id=ticket_id, protocol_response=True)
+    return decline_card(request, ticket_id=ticket_id, protocol_response=True, legacy=False)
 
 
 @csrf_exempt
