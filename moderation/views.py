@@ -776,6 +776,79 @@ def product_event(request: HttpRequest) -> JsonResponse:
         return error(400, "INVALID_REQUEST", schema_error)
     if product_id is None or not event_type or not idempotency_key:
         return error(400, "INVALID_REQUEST", "product_id, event_type and idempotency_key are required")
+    if event_type == "DELETED":
+        with transaction.atomic():
+            _, created = IncomingProductEvent.objects.get_or_create(
+                idempotency_key=idempotency_key,
+                defaults={"event_type": event_type, "product_id": product_id, "payload": payload},
+            )
+            if not created:
+                return JsonResponse({"status": "duplicate_ignored"}, status=202)
+
+            card_id = ModerationCard.objects.filter(product_id=product_id).values_list("pk", flat=True).first()
+            if card_id is not None:
+                card = lock_card(card_id)
+                if card is not None:
+                    card.outgoing_events.filter(event_type="MODERATED", delivered=False).delete()
+                    card.delete()
+        return JsonResponse({"status": "archived"}, status=202)
+
+    if event_type == "EDITED":
+        with transaction.atomic():
+            _, created = IncomingProductEvent.objects.get_or_create(
+                idempotency_key=idempotency_key,
+                defaults={"event_type": event_type, "product_id": product_id, "payload": payload},
+            )
+            if not created:
+                return JsonResponse({"status": "duplicate_ignored"}, status=202)
+            card = ModerationCard.objects.filter(product_id=product_id).first()
+            if card is None:
+                return JsonResponse({"status": "accepted"}, status=202)
+            card = lock_card(card.pk)
+            if card is None:
+                return error(400, "INVALID_REQUEST", "Product not found in moderation")
+            # Канон: EDITED на HARD_BLOCKED игнорируется (в т.ч. гонка с hard-block)
+            if card.status == ModerationCard.Status.HARD_BLOCKED:
+                return JsonResponse({"status": "ignored_hard_blocked"}, status=202)
+            card.status = ModerationCard.Status.PENDING
+            card.assigned_moderator_id = None
+            card.claimed_at = None
+            card.claim_expires_at = None
+            card.decision_at = None
+            OutgoingModerationEvent.objects.filter(card=card, delivered=False).delete()
+            card.json_before = card.json_after
+            next_after = event_payload.get("json_after") or event_payload.get("product") or card.json_after
+            if isinstance(next_after, dict):
+                next_after = {**next_after}
+                skus = next_after.get("skus")
+                if isinstance(skus, list):
+                    cleaned = []
+                    for sku in skus:
+                        if isinstance(sku, dict):
+                            sku = {**sku}
+                            sku.pop("cost_price", None)
+                            sku.pop("reserved_quantity", None)
+                            cleaned.append(sku)
+                        else:
+                            cleaned.append(sku)
+                    next_after["skus"] = cleaned
+            card.json_after = next_after
+            card.kind = ModerationCard.Kind.EDIT
+            card.save(
+                update_fields=[
+                    "decision_at",
+                    "status",
+                    "assigned_moderator_id",
+                    "claimed_at",
+                    "claim_expires_at",
+                    "json_before",
+                    "json_after",
+                    "kind",
+                    "updated_at",
+                ]
+            )
+        return JsonResponse({"status": "accepted"}, status=202)
+
     if IncomingProductEvent.objects.filter(idempotency_key=idempotency_key).exists():
         return JsonResponse({"status": "duplicate_ignored"}, status=202)
 
@@ -786,15 +859,6 @@ def product_event(request: HttpRequest) -> JsonResponse:
         payload=payload,
     )
     card = ModerationCard.objects.filter(product_id=product_id).first()
-
-    if event_type == "DELETED":
-        if card is not None:
-            with transaction.atomic():
-                card = lock_card(card.pk)
-                if card is not None:
-                    card.outgoing_events.filter(event_type="MODERATED", delivered=False).delete()
-                    card.delete()
-        return JsonResponse({"status": "archived"}, status=202)
 
     if card is not None and card.status == ModerationCard.Status.HARD_BLOCKED:
         return JsonResponse({"status": "ignored_hard_blocked"}, status=202)
@@ -841,51 +905,6 @@ def product_event(request: HttpRequest) -> JsonResponse:
         )
         return JsonResponse({"status": "accepted"}, status=202)
 
-    if event_type == "EDITED" and card is not None:
-        with transaction.atomic():
-            card = lock_card(card.pk)
-            if card is None:
-                return error(400, "INVALID_REQUEST", "Product not found in moderation")
-            # Канон: EDITED на HARD_BLOCKED игнорируется (в т.ч. гонка с hard-block)
-            if card.status == ModerationCard.Status.HARD_BLOCKED:
-                return JsonResponse({"status": "ignored_hard_blocked"}, status=202)
-            card.status = ModerationCard.Status.PENDING
-            card.assigned_moderator_id = None
-            card.claimed_at = None
-            card.claim_expires_at = None
-            card.decision_at = None
-            OutgoingModerationEvent.objects.filter(card=card, delivered=False).delete()
-            card.json_before = card.json_after
-            next_after = event_payload.get("json_after") or event_payload.get("product") or card.json_after
-            if isinstance(next_after, dict):
-                next_after = {**next_after}
-                skus = next_after.get("skus")
-                if isinstance(skus, list):
-                    cleaned = []
-                    for sku in skus:
-                        if isinstance(sku, dict):
-                            sku = {**sku}
-                            sku.pop("cost_price", None)
-                            sku.pop("reserved_quantity", None)
-                            cleaned.append(sku)
-                        else:
-                            cleaned.append(sku)
-                    next_after["skus"] = cleaned
-            card.json_after = next_after
-            card.kind = ModerationCard.Kind.EDIT
-            card.save(
-                update_fields=[
-                    "decision_at",
-                    "status",
-                    "assigned_moderator_id",
-                    "claimed_at",
-                    "claim_expires_at",
-                    "json_before",
-                    "json_after",
-                    "kind",
-                    "updated_at",
-                ]
-            )
     return JsonResponse({"status": "accepted"}, status=202)
 
 

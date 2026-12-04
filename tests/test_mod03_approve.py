@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from moderation.models import ModerationCard, OutgoingModerationEvent
+from moderation.models import IncomingProductEvent, ModerationCard, OutgoingModerationEvent
 
 
 def make_card(
@@ -801,22 +801,38 @@ def test_edited_cancels_approval_already_loaded_by_outbox(client, settings, monk
     assert approve.status_code == 500
     cached_event = OutgoingModerationEvent.objects.select_related("card").get(card=card)
 
-    settings.B2B_BASE_URL = "https://b2b.example.test"
-    edited = client.post(
-        "/api/v1/events/product",
-        {
-            "event_type": "PRODUCT_EDITED",
-            "idempotency_key": str(uuid.uuid4()),
-            "occurred_at": "2026-03-20T12:00:00Z",
-            "payload": {
-                "product_id": str(card.product_id),
-                "seller_id": str(card.seller_id),
-                "json_after": {"title": "Updated title", "skus": card.json_after["skus"]},
+    edit_key = str(uuid.uuid4())
+
+    def send_edited():
+        return client.post(
+            "/api/v1/events/product",
+            {
+                "event_type": "PRODUCT_EDITED",
+                "idempotency_key": edit_key,
+                "occurred_at": "2026-03-20T12:00:00Z",
+                "payload": {
+                    "product_id": str(card.product_id),
+                    "seller_id": str(card.seller_id),
+                    "json_after": {"title": "Updated title", "skus": card.json_after["skus"]},
+                },
             },
-        },
-        content_type="application/json",
-        HTTP_X_SERVICE_KEY=settings.SERVICE_KEY,
-    )
+            content_type="application/json",
+            HTTP_X_SERVICE_KEY=settings.SERVICE_KEY,
+        )
+
+    def interrupt_save(instance, **kwargs):
+        assert IncomingProductEvent.objects.filter(idempotency_key=edit_key).exists()
+        raise RuntimeError("interrupted EDITED")
+
+    with monkeypatch.context() as failing_request:
+        failing_request.setattr(ModerationCard, "save", interrupt_save)
+        with pytest.raises(RuntimeError, match="interrupted EDITED"):
+            send_edited()
+
+    assert not IncomingProductEvent.objects.filter(idempotency_key=edit_key).exists()
+    assert OutgoingModerationEvent.objects.filter(pk=cached_event.pk, delivered=False).exists()
+    edited = send_edited()
+    settings.B2B_BASE_URL = "https://b2b.example.test"
     assert edited.status_code == 202, edited.json()
 
     def unexpected_post(*args, **kwargs):

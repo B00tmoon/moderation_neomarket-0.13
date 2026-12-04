@@ -1049,7 +1049,7 @@ def test_hard_block_invalidates_approval_loaded_by_worker(client, settings, monk
 
 
 @pytest.mark.django_db
-def test_worker_delivers_hard_block_after_product_deletion(client, settings, monkeypatch):
+def test_worker_delivers_hard_block_after_product_deletion_retry(client, settings, monkeypatch):
     from moderation.views import deliver_pending_outgoing_events
 
     settings.B2B_BASE_URL = ""
@@ -1080,13 +1080,44 @@ def test_worker_delivers_hard_block_after_product_deletion(client, settings, mon
     assert deliver_pending_outgoing_events()["failed"] == 1
     assert not sent
 
-    deleted = client.post(
-        "/api/v1/events/product",
-        {"event": "DELETED", "idempotency_key": str(uuid.uuid4()), "product_id": str(card.product_id)},
-        content_type="application/json",
-        HTTP_X_SERVICE_KEY=settings.SERVICE_KEY,
-    )
+    original_outbox_key = event.idempotency_key
+    delete_key = str(uuid.uuid4())
+
+    def send_deleted():
+        return client.post(
+            "/api/v1/b2b/events",
+            {
+                "event_type": "PRODUCT_DELETED",
+                "idempotency_key": delete_key,
+                "occurred_at": "2026-03-20T12:00:00Z",
+                "payload": {"product_id": str(card.product_id)},
+            },
+            content_type="application/json",
+            HTTP_X_SERVICE_KEY=settings.SERVICE_KEY,
+        )
+
+    def interrupt_delete(instance):
+        assert IncomingProductEvent.objects.filter(idempotency_key=delete_key).exists()
+        raise RuntimeError("interrupted after recording DELETED")
+
+    with monkeypatch.context() as failing_request:
+        failing_request.setattr(ModerationCard, "delete", interrupt_delete)
+        with pytest.raises(RuntimeError, match="interrupted after recording DELETED"):
+            send_deleted()
+
+    assert not IncomingProductEvent.objects.filter(idempotency_key=delete_key).exists()
+    assert ModerationCard.objects.get(pk=card.pk).status == ModerationCard.Status.HARD_BLOCKED
+    event.refresh_from_db()
+    assert event.card_id == card.pk
+    assert not event.delivered
+
+    deleted = send_deleted()
     assert deleted.status_code == 202
+    assert deleted.json()["status"] == "archived"
+    duplicate = send_deleted()
+    assert duplicate.status_code == 202
+    assert duplicate.json()["status"] == "duplicate_ignored"
+    assert IncomingProductEvent.objects.filter(idempotency_key=delete_key).count() == 1
     assert not ModerationCard.objects.filter(pk=card.pk).exists()
     event.refresh_from_db()
     assert event.card_id is None
@@ -1098,7 +1129,7 @@ def test_worker_delivers_hard_block_after_product_deletion(client, settings, mon
     assert event.delivered
     assert event.delivered_at is not None
     assert sent == [event.payload]
-    assert sent[0]["idempotency_key"] == str(event.idempotency_key)
+    assert sent[0]["idempotency_key"] == str(original_outbox_key)
     assert sent[0]["product_id"] == str(card.product_id)
     assert sent[0]["hard_block"] is True
 
